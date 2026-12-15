@@ -54,7 +54,7 @@ class TestViewer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.headers["Cache-Control"], "no-store")
         self.assertIn(viewer.PATH, oauth_server.render_nav(self.account))
         buttons = wcl_session_command.DesktopView().children
-        self.assertEqual([b.url for b in buttons if b.url], [SITE + viewer.PATH])
+        self.assertEqual([b.url for b in buttons if b.url], [])
 
     async def test_login_and_denied_accounts(self):
         result = await self.client.get(viewer.PATH, headers={"Host": "guild.example"}, allow_redirects=False)

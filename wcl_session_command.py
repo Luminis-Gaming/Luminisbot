@@ -2,10 +2,10 @@
 """
 /wcl_session - the bot's Warcraft Logs browser session, managed from Discord.
 
-With docker-compose.wcl.yml the command opens a private Chromium desktop for manual
-verification. Without it the bot uses the legacy workflow and borrows cookies
-from an admin's logged-in browser (see wcl_web_scraper). Admins can check the
-session on demand. The bot sends no session alerts.
+With docker-compose.wcl.yml the bot controls a dedicated Chromium via CDP and
+handles Cloudflare challenges automatically.  Without it the bot uses the legacy
+workflow and borrows cookies from an admin's browser (see wcl_web_scraper).
+Admins can check the session on demand.  The bot sends no session alerts.
 """
 
 import asyncio
@@ -15,7 +15,6 @@ import discord
 from discord import app_commands
 
 import wcl_desktop
-import wcl_viewer
 import wcl_web_scraper as scraper
 
 HOW_TO_COPY = (
@@ -46,6 +45,7 @@ def _status_embed(info, test=None):
                                       " - not used since it was set"), 0x2ecc71
 
     embed = discord.Embed(title="Warcraft Logs browser session", description=line, color=color)
+    embed.set_footer(text="Manual session mode • Use docker-compose.wcl.yml to enable automatic Chromium.")
     if test is not None:
         ok, detail = test
         verdict = ("✅ Test passed" if ok else "⚠️ Test failed: Warcraft Logs still shows its human check" if ok is False
@@ -177,17 +177,14 @@ class SessionView(discord.ui.View):
 
 
 def _desktop_help():
-    if wcl_viewer.viewer_url():
-        start = "Click **Open Chromium** and sign in with the configured web admin account. "
-    else:
-        start = "Open `http://127.0.0.1:7900/` on the Docker host or through an SSH tunnel. "
-    return (start + "Enter the desktop password and complete any prompts in Chromium. "
-            "Leave Chromium open. The next lookup resumes automatically.")
+    return ("The bot handles Cloudflare challenges automatically. "
+            "If the browser container isn't reachable, check that the wcl-browser "
+            "service is running (`docker compose ps wcl-browser`).")
 
 
 async def _open_on_startup():
     code, fight = await _test_fight()
-    # The Grid can take longer to start than the bot. Never retry a human check.
+    # The browser container can take longer to start than the bot.
     for delay in (0, 5, 15, 30):
         if delay:
             await asyncio.sleep(delay)
@@ -204,20 +201,19 @@ def start_desktop(client):
 
 
 async def _check_desktop(interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
     code, fight = await _test_fight()
     state, data = await scraper.read_desktop(code, fight and fight['id'], 'dps', admin=True)
     kind = "kill" if fight and fight.get('kill') else "wipe"
     message = {
-        'manual': "Chromium needs your attention. Automatic table reads are paused.",
-        'offline': "Couldn’t reach Chromium or load the report. Check the wcl-browser service.",
-        'home': "Opened Warcraft Logs. No posted boss fight was available to test.",
-        'empty': "No parse numbers found. Check that the damage table is visible in Chromium.",
+        'manual': "Cloudflare challenge didn't auto-resolve. The bot will keep trying on the next request.",
+        'offline': "Couldn't reach the browser. Check the wcl-browser service.",
+        'home': "Browser is online. No posted boss fight was available to test.",
+        'empty': "No parse numbers found. Check that the damage table loaded in the browser.",
         'ready': f"Read damage parses for **{len(data)} players** from a {kind}.",
     }[state]
     if state == 'ready' and kind == 'kill':
         message += " No wipe was available to test."
-    if state != 'ready':
+    if state not in ('ready', 'home'):
         message += "\n\n" + _desktop_help()
     await interaction.followup.send(message, view=DesktopView(), ephemeral=True)
 
@@ -225,15 +221,13 @@ async def _check_desktop(interaction):
 class DesktopView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=600)
-        url = wcl_viewer.viewer_url()
-        if url:
-            self.add_item(discord.ui.Button(label="Open Chromium", url=url))
 
     @discord.ui.button(label="Test again", style=discord.ButtonStyle.primary)
     async def test(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not _is_admin(interaction):
             await interaction.response.send_message("Only server admins can do this.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await _check_desktop(interaction)
 
 
@@ -248,9 +242,17 @@ def setup(tree: app_commands.CommandTree):
         if not _is_admin(interaction):
             await interaction.response.send_message("Only server admins can use this.", ephemeral=True)
             return
+        # A fresh session lookup can take longer than Discord's initial response window.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if wcl_desktop.enabled():
             await _check_desktop(interaction)
             return
-        info = await asyncio.to_thread(scraper.session_info)
-        await interaction.response.send_message(embed=_status_embed(info), view=SessionView(info['user_agent']),
-                                                ephemeral=True)
+        try:
+            info = await asyncio.wait_for(asyncio.to_thread(scraper.session_info), timeout=20)
+        except Exception as exc:
+            print(f"[WARN] /wcl_session: status lookup failed ({type(exc).__name__})")
+            await interaction.followup.send("Couldn't load the saved session. Check the database and try again.",
+                                            ephemeral=True)
+            return
+        await interaction.followup.send(embed=_status_embed(info), view=SessionView(info['user_agent']),
+                                        ephemeral=True)

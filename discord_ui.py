@@ -6,6 +6,7 @@ import re
 import time
 import discord
 import aiohttp
+from wcl_desktop import report_url
 from wcl_api import (
     get_wcl_token,
     get_fight_details,
@@ -435,7 +436,7 @@ def _format_overheal_mobile(entry):
 
 # Footer line when a table has no parses, by fight_details['parses_unavailable'] (see wcl_api.get_fight_details)
 PARSES_UNAVAILABLE_NOTES = {
-    'rejected': "⚠️ No parses: Warcraft Logs rejected the bot's browser session - an admin can refresh it with /wcl_session",
+    'rejected': "Warcraft Logs needs verification. Open the table below in your own browser to check parses.",
     'no_session': "No parses: Warcraft Logs only ranks kills, and wipe parses need a browser session (/wcl_session)",
     'failed': "No parses: couldn't fetch this wipe's parses from Warcraft Logs",
     'not_ranked': "No parses yet: Warcraft Logs hasn't ranked this kill - try again in a few minutes",
@@ -904,9 +905,7 @@ class FightSelect(discord.ui.Select):
                     encounter_name
                 )
                 
-                # Link button to view the fight on WCL
-                wcl_url = f"https://www.warcraftlogs.com/reports/{self.report_code}#fight={fight_id}"
-                link_view = WclLinkView(wcl_url)
+                link_view = WclLinkView(self.report_code, fight_id, self.metric)
                 await send_ephemeral_with_auto_delete(
                     interaction, 
                     embed=embed,
@@ -938,12 +937,12 @@ class FightSelect(discord.ui.Select):
                 await send_ephemeral_with_auto_delete(interaction, content=formatted_table)
 
 class WclLinkView(discord.ui.View):
-    """View with a link button to the fight on Warcraft Logs."""
-    def __init__(self, wcl_url):
+    """Open the selected fight and metric in the reader's own browser."""
+    def __init__(self, report_code, fight_id, metric):
         super().__init__(timeout=300)
         self.add_item(discord.ui.Button(
-            label="View on Warcraft Logs",
-            url=wcl_url,
+            label="View damage on Warcraft Logs" if metric == "dps" else "View healing on Warcraft Logs",
+            url=report_url(report_code, fight_id, metric),
             style=discord.ButtonStyle.link,
             emoji="🔗"
         ))

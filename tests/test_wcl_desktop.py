@@ -1,5 +1,7 @@
-"""Exercise the private desktop through a local stand-in for Selenium Grid."""
+"""Exercise the CDP-based desktop browser through a local stand-in for Chrome."""
 
+import asyncio
+import json
 import os
 import unittest
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import wcl_api
+from discord_ui import WclLinkView
 import wcl_desktop as desktop
 import wcl_session_command as command
 import wcl_web_scraper as scraper
@@ -23,41 +26,127 @@ TABLE = """
 """
 
 
+class TestSessionCommand(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(patch.dict(os.environ, WCL_DESKTOP=""))
+        client = discord.Client(intents=discord.Intents.none())
+        tree = discord.app_commands.CommandTree(client)
+        command.setup(tree)
+        self.callback = tree.get_command("wcl_session").callback
+        permissions = SimpleNamespace(administrator=True, manage_guild=False)
+        self.interaction = Mock(response=AsyncMock(), followup=AsyncMock(),
+                                user=SimpleNamespace(guild_permissions=permissions))
+
+    async def test_fight_links_open_selected_table(self):
+        for metric, table in (("dps", "damage-done"), ("hps", "healing")):
+            button, = WclLinkView("ABC12", 9, metric).children
+            self.assertEqual(button.url, f"https://www.warcraftlogs.com/reports/ABC12?fight=9&type={table}")
+            self.assertIn(table.split("-")[0], button.label)
+
+    async def test_acknowledges_before_first_database_lookup(self):
+        def lookup():
+            self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+            return dict(status="none", source="none", cookie_names=[], user_agent="")
+
+        with patch.object(scraper, "session_info", side_effect=lookup):
+            await self.callback(self.interaction)
+        self.interaction.response.send_message.assert_not_awaited()
+        sent = self.interaction.followup.send.await_args.kwargs
+        self.assertTrue(sent["ephemeral"])
+        self.assertIsInstance(sent["view"], command.SessionView)
+        self.assertIn("Manual session mode", sent["embed"].footer.text)
+
+    async def test_failed_lookup_finishes_private_response(self):
+        with patch.object(scraper, "session_info", side_effect=TimeoutError("sensitive details")):
+            await self.callback(self.interaction)
+        self.interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        sent = self.interaction.followup.send.await_args
+        self.assertTrue(sent.kwargs["ephemeral"])
+        self.assertIn("database", sent.args[0])
+        self.assertNotIn("sensitive details", sent.args[0])
+
+
+class _CDPStub:
+    """Stand-in for Chrome's CDP endpoint. Tracks page URL and responds to
+    /json (tab list) and WebSocket evaluate/navigate commands."""
+
+    def __init__(self, content=TABLE):
+        self.url = None
+        self.content = content
+        self.calls = []
+
+    def setup_routes(self, app):
+        app.router.add_get("/json", self.json_handler)
+        app.router.add_get("/devtools/page/stub", self.ws_handler)
+
+    async def json_handler(self, request):
+        self.calls.append("/json")
+        tabs = [{"type": "page",
+                 "webSocketDebuggerUrl": f"ws://0.0.0.0:9222/devtools/page/stub"}]
+        return web.json_response(tabs)
+
+    async def ws_handler(self, request):
+        self.calls.append("/devtools/page/stub")
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type != web.WSMsgType.TEXT:
+                break
+            data = json.loads(msg.data)
+            mid = data["id"]
+            method = data["method"]
+
+            if method == "Page.navigate":
+                self.url = data["params"]["url"]
+                await ws.send_json({"id": mid, "result": {"frameId": "f"}})
+
+            elif method == "Runtime.evaluate":
+                value = self._evaluate(data["params"]["expression"])
+                await ws.send_json({"id": mid, "result": {"result": {"type": "string", "value": value}}})
+
+            elif method == "Input.dispatchMouseEvent":
+                await ws.send_json({"id": mid, "result": {}})
+
+            else:
+                await ws.send_json({"id": mid, "result": {}})
+        return ws
+
+    def _evaluate(self, expression):
+        if "challenges.cloudflare.com" in expression and "getBoundingClientRect" in expression:
+            return None
+        if "challenges.cloudflare.com" in expression and "human-challenge" in expression and "return 'ok'" in expression:
+            if self.content == "challenge":
+                return "challenge"
+            if self.url in (None, "about:blank"):
+                return "blank"
+            return "ok"
+        if self.url in (None, "about:blank"):
+            return "blank"
+        if self.content == "challenge":
+            return "challenge"
+        # Check if the target URL in the JS matches the current URL.
+        # The _read_js embeds the target as a JSON string.
+        import re
+        m = re.search(r'new URL\("([^"]+)"\)', expression)
+        if m and m.group(1) != self.url:
+            return "other"
+        return self.content
+
+
 class TestDesktop(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.url = None
-        self.content = TABLE
-        self.calls = []
+        self.cdp = _CDPStub()
         app = web.Application()
-        app.router.add_route("*", "/{path:.*}", self.grid)
+        self.cdp.setup_routes(app)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
-        self.enterContext(patch.dict(os.environ, WCL_DESKTOP="1", WCL_DESKTOP_ADMIN=""))
-        self.enterContext(patch.object(desktop, "DRIVER", str(server.make_url("")).rstrip("/")))
-        self.enterContext(patch.object(desktop, "_paused", False))
+        host = f"127.0.0.1:{server.port}"
+        self.enterContext(patch.dict(os.environ, WCL_DESKTOP="1"))
+        self.enterContext(patch.object(desktop, "CDP_HOST", "127.0.0.1"))
+        self.enterContext(patch.object(desktop, "CDP_PORT", str(server.port)))
+        self.enterContext(patch.object(desktop, "CDP_BASE", f"http://{host}"))
         self.legacy = self.enterContext(patch.object(scraper, "_load_session", side_effect=AssertionError))
-
-    async def grid(self, request):
-        self.calls.append(request.path)
-        if request.path == "/status":
-            active = {"sessionId": "one"} if self.url else None
-            value = {"nodes": [{"slots": [{"session": active}]}]}
-        elif request.path == "/session":
-            self.url = "blank"
-            value = {"sessionId": "one"}
-        elif request.path == "/session/one/url":
-            self.url = (await request.json())["url"]
-            value = None
-        elif request.path == "/session/one/execute/sync":
-            target, = (await request.json())["args"]
-            if self.url == "blank" or self.content == "manual":
-                value = "blank" if self.url == "blank" else "manual"
-            else:
-                value = self.content if target == self.url else "other"
-        else:
-            raise web.HTTPNotFound()
-        return web.json_response({"value": value})
 
     async def scrape(self, metric="dps"):
         return await scraper.scrape_wcl_web_data(None, "ABC12", 3, 0, 5000, 1, metric)
@@ -67,61 +156,60 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
         with patch.object(wcl_api, "get_fight_details_with_compare_type", return_value=details):
             result = await wcl_api.get_fight_details(None, None, "ABC12", 3, 1, 5, "dps")
         self.assertEqual(result["scraped_parses"]["Raider"], {"rankPercent": 92, "bracketPercent": 0})
-        self.assertEqual(self.url, "https://www.warcraftlogs.com/reports/ABC12?fight=3&type=damage-done")
+        self.assertIn("damage-done", self.cdp.url)
         await self.scrape("hps")
-        self.assertTrue(self.url.endswith("fight=3&type=healing"))
-        self.assertEqual(self.calls.count("/session"), 1)
+        self.assertIn("healing", self.cdp.url)
         self.legacy.assert_not_called()
 
-    async def test_check_pauses_until_admin_verifies_without_leaving_the_page(self):
-        self.content = "manual"
-        self.assertEqual(await self.scrape(), {})
-        self.assertEqual(scraper.session_status(), "rejected")
-        count = len(self.calls)
-        await self.scrape("hps")
-        self.assertEqual(self.calls[count:], ["/status", "/session/one/execute/sync"])
-        state, _ = await desktop.fetch("ABC12", 4, "dps", scraper.parse_table_response, admin=True)
-        self.assertEqual(state, "manual")
-        self.assertEqual(self.calls.count("/session/one/url"), 1)
-        self.content = TABLE
-        self.assertIn("Raider", await self.scrape())
-        self.assertFalse(desktop.paused())
-        self.assertIn("Raider", await self.scrape("hps"))
+    async def test_challenge_auto_resolves(self):
+        self.cdp.content = "challenge"
 
-    async def test_interrupted_verification_waits_for_admin_on_new_browser(self):
-        self.content = "manual"
-        await self.scrape()
-        self.url = None
-        self.content = TABLE
-        self.assertEqual(await self.scrape(), {})
-        self.assertEqual(self.calls.count("/session/one/url"), 1)
-        state, _ = await scraper.read_desktop("ABC12", 3, "dps", admin=True)
-        self.assertEqual(state, "ready")
+        async def resolve_after_delay():
+            await asyncio.sleep(0.5)
+            self.cdp.content = TABLE
+
+        task = asyncio.create_task(resolve_after_delay())
+        result = await self.scrape()
+        await task
+        self.assertIn("Raider", result)
+
+    async def test_persistent_challenge_returns_empty(self):
+        self.cdp.content = "challenge"
+        with patch.object(desktop, "_click_challenge", new_callable=AsyncMock, return_value=False):
+            result = await self.scrape()
+        self.assertEqual(result, {})
+        self.assertFalse(desktop.paused())
 
     async def test_api_rankings_do_not_start_browser(self):
         details = {"rankings": {"data": [{"roles": {}}]}}
         with patch.object(wcl_api, "get_fight_details_with_compare_type", return_value=details):
             result = await wcl_api.get_fight_details(None, None, "ABC12", 3, 1, 5, "dps", is_kill=True)
         self.assertIs(details, result)
-        self.assertFalse(self.calls)
+        self.assertFalse(self.cdp.calls)
 
-    async def test_driver_failure_never_falls_back_to_cookies(self):
-        with patch.object(desktop, "_browser", side_effect=TimeoutError):
+    async def test_offline_never_falls_back_to_cookies(self):
+        with patch.object(desktop, "_tab_ws", side_effect=TimeoutError):
             self.assertEqual(await self.scrape(), {})
         self.legacy.assert_not_called()
 
-    async def test_startup_handles_slow_grid_and_stops_at_human_check(self):
+    async def test_startup_handles_slow_browser(self):
         client = SimpleNamespace()
-        self.content = "manual"
-        with patch.object(command, "_test_fight", return_value=("ABC12", {"id": 3})) as latest, \
-                patch.object(desktop, "_browser", side_effect=[TimeoutError, "/session/one"]), \
-                patch.object(command.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+        attempt = 0
+
+        async def slow_fetch(*args, **kwargs):
+            nonlocal attempt
+            attempt += 1
+            if attempt <= 1:
+                return "offline", {}
+            return "home", {}
+
+        with patch.object(command, "_test_fight", return_value=("ABC12", {"id": 3})), \
+                patch.object(desktop, "fetch", side_effect=slow_fetch), \
+                patch.object(command.asyncio, "sleep", new_callable=AsyncMock):
             command.start_desktop(client)
             command.start_desktop(client)
             await client.wcl_startup_task
-            latest.assert_awaited_once()
-            sleep.assert_awaited_once_with(5)
-        self.assertTrue(desktop.paused())
+        self.assertFalse(desktop.paused())
 
     async def test_disabled_desktop_does_not_start(self):
         client = SimpleNamespace()
@@ -132,7 +220,7 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
     async def test_no_report_and_invalid_report(self):
         state, _ = await desktop.fetch(None, None, "dps", scraper.parse_table_response, admin=True)
         self.assertEqual(state, "home")
-        self.assertEqual(self.url, "https://www.warcraftlogs.com/")
+        self.assertEqual(self.cdp.url, "https://www.warcraftlogs.com/")
         with self.assertRaises(ValueError):
             desktop.report_url("../login", 1, "dps")
 
@@ -146,15 +234,19 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
                            user=SimpleNamespace(guild_permissions=permissions))
         await callback(interaction)
         interaction.response.send_message.assert_awaited_once()
-        self.assertFalse(self.calls)
+        self.assertFalse(self.cdp.calls)
         permissions.manage_guild = True
         with patch.object(command, "_test_fight", return_value=("ABC12", {"id": 3, "kill": False})):
             await callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         sent = interaction.followup.send.await_args
         self.assertTrue(sent.kwargs["ephemeral"])
-        self.assertIn("wipe", sent.args[0])
         buttons = sent.kwargs["view"].children
         self.assertEqual([button.label for button in buttons], ["Test again"])
+        interaction.response.defer.reset_mock()
+        with patch.object(command, "_test_fight", return_value=("ABC12", {"id": 3, "kill": False})):
+            await buttons[0].callback(interaction)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         permissions.manage_guild = False
         await buttons[0].callback(interaction)
         self.assertEqual(interaction.response.send_message.await_count, 2)

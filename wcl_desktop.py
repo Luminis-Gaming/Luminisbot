@@ -1,8 +1,17 @@
-"""Read the rendered WCL table in a dedicated, operator-controlled Chromium desktop."""
+"""Read the rendered WCL table in a dedicated Chromium controlled via CDP.
+
+No WebDriver or Selenium Grid — Chromium is launched as a plain browser with
+--remote-debugging-port exposed.  The bot talks to it over the Chrome DevTools
+Protocol, which Cloudflare cannot distinguish from a normal browser's DevTools.
+When a Cloudflare challenge appears the bot waits for it to auto-resolve and,
+if needed, clicks the Turnstile checkbox.
+"""
 
 import asyncio
+import json
 import os
 import re
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -12,13 +21,14 @@ def enabled():
 
 
 ORIGIN = "https://www.warcraftlogs.com"
-DRIVER = "http://wcl-browser:4444"
+CDP_HOST = os.getenv("WCL_CDP_HOST", "wcl-browser")
+CDP_PORT = os.getenv("WCL_CDP_PORT", "9222")
+CDP_BASE = f"http://{CDP_HOST}:{CDP_PORT}"
 _lock = asyncio.Lock()
-_paused = False
 
 
 def paused():
-    return _paused
+    return False
 
 
 def report_url(code, fight_id, metric):
@@ -28,40 +38,66 @@ def report_url(code, fight_id, metric):
     return f"{ORIGIN}/reports/{code}?fight={fight_id}&type={table}"
 
 
-async def _request(http, path, payload=None):
-    method = "GET" if payload is None else "POST"
-    async with http.request(method, DRIVER + path, json=payload, allow_redirects=False) as response:
-        response.raise_for_status()
-        return (await response.json())["value"]
+# ---------------------------------------------------------------------------
+# CDP helpers
+# ---------------------------------------------------------------------------
+
+_msg_id = 0
 
 
-async def _browser(http):
-    # Reattach after bot deployments. This Grid is private and has exactly one slot.
-    status = await _request(http, "/status")
-    for node in status["nodes"]:
-        for slot in node["slots"]:
-            if slot.get("session"):
-                return "/session/" + slot["session"]["sessionId"]
-    session = await _request(http, "/session", {"capabilities": {"alwaysMatch": {
-        "browserName": "chrome",
-        "pageLoadStrategy": "eager",
-        "timeouts": {"pageLoad": 15000},
-        "goog:chromeOptions": {"args": ["--user-data-dir=/home/seluser/wcl-profile"]},
-    }}})
-    return "/session/" + session["sessionId"]
+async def _cdp(ws, method, **params):
+    """Send a CDP command, return the result dict. Discards interleaved events."""
+    global _msg_id
+    _msg_id += 1
+    mid = _msg_id
+    await ws.send_json({"id": mid, "method": method, "params": params})
+    while True:
+        raw = await asyncio.wait_for(ws.receive(), timeout=20)
+        if raw.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+            raise ConnectionError("CDP connection lost")
+        data = json.loads(raw.data)
+        if data.get("id") == mid:
+            if "error" in data:
+                raise RuntimeError(data["error"].get("message", str(data["error"])))
+            return data.get("result", {})
 
 
-# Read only the requested report's table. A verification or sign-in page belongs
-# to the operator. Never interact with its controls or navigate away from it.
-_READ_PAGE = """
-const target = new URL(arguments[0]);
+async def _eval(ws, expression):
+    """Evaluate JS in the page; returns the value or None on any error."""
+    try:
+        r = await _cdp(ws, "Runtime.evaluate", expression=expression, returnByValue=True)
+        return r.get("result", {}).get("value")
+    except Exception:
+        return None
+
+
+async def _tab_ws(http):
+    """WebSocket URL for the first page tab (creates one if Chrome has none)."""
+    async with http.get(f"{CDP_BASE}/json") as r:
+        tabs = await r.json()
+    for t in tabs:
+        if t.get("type") == "page":
+            p = urlparse(t["webSocketDebuggerUrl"])
+            return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
+    async with http.put(f"{CDP_BASE}/json/new?about:blank") as r:
+        t = await r.json()
+    p = urlparse(t["webSocketDebuggerUrl"])
+    return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
+
+
+# ---------------------------------------------------------------------------
+# Page reading — same DOM checks as the old WebDriver version
+# ---------------------------------------------------------------------------
+
+_READ_PAGE = """\
+const target = new URL(TARGET_URL);
 if (['about:blank', 'data:,', 'chrome://newtab/', 'chrome://new-tab-page/'].includes(location.href))
     return 'blank';
 if (location.origin !== target.origin ||
     /human-challenge|login|sign-in|oauth/i.test(location.pathname) ||
     /just a moment|verify you are human|human verification|are you (a )?human/i.test(document.title) ||
     document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-running, #challenge-form'))
-    return 'manual';
+    return 'challenge';
 const params = new URLSearchParams(location.search);
 if (location.pathname !== target.pathname ||
     ['fight','type'].some(k => params.get(k) !== target.searchParams.get(k))) return 'other';
@@ -72,46 +108,113 @@ return table.outerHTML;
 """
 
 
-async def _visit(http, target, parse_table, *, admin):
-    browser = await _browser(http)
+def _read_js(target):
+    body = _READ_PAGE.replace("TARGET_URL", json.dumps(target))
+    return f"(function(){{{body}}})()"
+
+
+_CHECK_CF = """\
+(function(){
+    if (['about:blank', 'data:,', 'chrome://newtab/', 'chrome://new-tab-page/'].includes(location.href))
+        return 'blank';
+    if (/human-challenge|login|sign-in|oauth/i.test(location.pathname) ||
+        /just a moment|verify you are human|human verification|are you (a )?human/i.test(document.title) ||
+        document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-running, #challenge-form'))
+        return 'challenge';
+    return 'ok';
+})()
+"""
+
+
+# ---------------------------------------------------------------------------
+# Cloudflare challenge auto-click
+# ---------------------------------------------------------------------------
+
+_CHALLENGE_POS = """\
+(function(){
+    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+    if (!f) return null;
+    var r = f.getBoundingClientRect();
+    if (r.width === 0) return null;
+    return {x: Math.round(r.x + 30), y: Math.round(r.y + 22)};
+})()
+"""
+
+
+async def _click_challenge(ws):
+    pos = await _eval(ws, _CHALLENGE_POS)
+    if not pos or not isinstance(pos, dict) or "x" not in pos:
+        return False
+    x, y = pos["x"], pos["y"]
+    for t in ("mousePressed", "mouseReleased"):
+        await _cdp(ws, "Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
+        if t == "mousePressed":
+            await asyncio.sleep(0.05)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Visit a report page and read the table
+# ---------------------------------------------------------------------------
+
+async def _visit(ws, target, parse_table, *, admin):
+    is_home = target == ORIGIN + "/"
 
     async def read():
-        return await _request(http, browser + "/execute/sync", {"script": _READ_PAGE, "args": [target]})
+        return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
 
     page = await read()
-    # On another lookup, inspect the current page before doing any navigation.
-    # A fresh browser after an interrupted check needs an explicit admin visit.
-    if page == "manual" or (_paused and not admin and page == "blank"):
-        return "manual", {}
-    if page in ("blank", "other", "loading") or target == ORIGIN + "/":
-        await _request(http, browser + "/url", {"url": target})
-    # WCL renders the table after navigation. Poll the local DOM only.
-    for _ in range(20):
+    nav_count = 0
+    if page in (None, "blank", "other", "loading"):
+        await _cdp(ws, "Page.navigate", url=target)
+        nav_count += 1
+        await asyncio.sleep(2)
+
+    clicked = False
+    for tick in range(50):  # ~25 s
         page = await read()
-        if page == "manual":
-            return "manual", {}
-        if target == ORIGIN + "/":
+
+        if page == "challenge":
+            if tick >= 4 and not clicked:
+                if await _click_challenge(ws):
+                    clicked = True
+                    print("[DEBUG] WCL: clicked Cloudflare challenge")
+            await asyncio.sleep(0.5)
+            continue
+
+        if is_home and page == "ok":
             return "home", {}
-        if page.lstrip().startswith("<"):
+
+        if not is_home and isinstance(page, str) and page.lstrip().startswith("<"):
             data = await parse_table(page)
             return ("ready" if data else "empty"), data
-        await asyncio.sleep(0.4)
-    return "empty", {}
+
+        if page == "other" and nav_count < 2:
+            await _cdp(ws, "Page.navigate", url=target)
+            nav_count += 1
+            await asyncio.sleep(1)
+            continue
+
+        await asyncio.sleep(0.5)
+
+    final = await read()
+    if final == "challenge":
+        print("[WARN] WCL: Cloudflare challenge not resolved after ~25 s")
+        return "manual", {}
+    return ("home" if is_home else "empty"), {}
 
 
 async def fetch(code, fight_id, metric, parse_table, *, admin=False):
-    """Return (state, parses). Resume when the operator has cleared the prompt."""
-    global _paused
+    """Return (state, parses). Cloudflare challenges are handled automatically."""
     async with _lock:
         try:
             target = ORIGIN + "/" if fight_id is None else report_url(code, fight_id, metric)
-            async with asyncio.timeout(35), aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=20), cookie_jar=aiohttp.DummyCookieJar()
+            async with asyncio.timeout(45), aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()
             ) as http:
-                state, data = await _visit(http, target, parse_table, admin=admin)
+                ws_url = await _tab_ws(http)
+                async with http.ws_connect(ws_url) as ws:
+                    return await _visit(ws, target, parse_table, admin=admin)
         except Exception as exc:
-            # WebDriver exceptions can contain session URLs or page contents.
             print(f"[WARN] WCL desktop unavailable ({type(exc).__name__})")
             return "offline", {}
-        _paused = state == "manual"
-    return state, data

@@ -91,6 +91,11 @@ and any human checks in that window. The browser profile stays in the
    immediately. While verification is pending, the bot leaves the page alone
    and continues posting API data without sending session DMs.
 
+If verification loops, stop retrying in the desktop. [Cloudflare lists Selenium
+as unsupported for production challenges](https://developers.cloudflare.com/cloudflare-challenges/reference/supported-browsers/).
+Use the damage or healing link below the Discord table to open the selected
+pull in your usual browser. This does not authorize the bot or import percentiles.
+
 Leaving `WCL_DESKTOP_ADMIN` blank disables the HTTPS viewer. The local viewer
 at <http://127.0.0.1:7900/> remains available on the Docker host. Anyone with
 desktop access can use the signed-in profile. Only sign in with an account
