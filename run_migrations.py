@@ -682,6 +682,15 @@ def run_migrations():
 
         logger.info("[MIGRATIONS] ✓ auction house tables ready")
 
+        # ============================================================================
+        # WCL BROWSER SESSION (wipe parses; schema lives in wcl_web_scraper.py)
+        # ============================================================================
+
+        from wcl_web_scraper import ensure_schema as ensure_wcl_session_schema
+        ensure_wcl_session_schema(cursor)
+
+        logger.info("[MIGRATIONS] ✓ wcl_browser_session table ready")
+
         conn.commit()
         cursor.close()
         conn.close()

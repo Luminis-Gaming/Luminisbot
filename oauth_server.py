@@ -65,6 +65,7 @@ import secrets
 import asyncio
 import aiohttp
 from aiohttp import web
+import wcl_viewer
 from datetime import datetime, timedelta
 from html import escape as html_escape
 import psycopg2
@@ -1417,6 +1418,7 @@ code { background: rgba(0,0,0,0.3); padding: 4px 8px; border-radius: 4px; font-s
 
 async def handle_admin_login_page(request):
     """GET /admin/login - show login page"""
+    next_field = '<input type="hidden" name="next" value="wcl">' if request.query.get('next') == 'wcl' else ''
     error = request.query.get('error', '')
     error_html = f'<p class="error">{html_escape(error)}</p>' if error else ''
     
@@ -1433,6 +1435,7 @@ async def handle_admin_login_page(request):
             <h1>Admin Login</h1>
             {error_html}
             <form method="POST" action="/admin/login">
+                {next_field}
                 <input type="text" name="username" placeholder="Username" required autofocus>
                 <input type="password" name="password" placeholder="Password" required>
                 <button type="submit" class="btn btn-primary" style="width:100%">Login</button>
@@ -1464,7 +1467,8 @@ async def handle_admin_login(request):
             cursor.close()
             conn.close()
             logger.warning(f"Failed login attempt for username: {username}")
-            raise web.HTTPFound('/admin/login?error=Invalid username or password')
+            retry = '&next=wcl' if data.get('next') == 'wcl' else ''
+            raise web.HTTPFound('/admin/login?error=Invalid username or password' + retry)
         
         # Update last login
         cursor.execute("UPDATE admin_users SET last_login = NOW() WHERE id = %s", (user['id'],))
@@ -1488,6 +1492,8 @@ async def handle_admin_login(request):
         
         # Redirect based on whether password change is required
         redirect_url = '/admin/change-password' if user['must_change_password'] else '/admin/characters'
+        if data.get('next') == 'wcl' and wcl_viewer.allowed(admin_sessions[session_token]):
+            redirect_url = wcl_viewer.PATH
         response = web.HTTPFound(redirect_url)
         # Secure: only ever sent over HTTPS (the site is behind HTTPS; plain-http logins won't stick).
         response.set_cookie('admin_session', session_token, max_age=86400, httponly=True, samesite='Lax',
@@ -1610,6 +1616,7 @@ async def handle_admin_logout(request):
 
 def render_nav(session, active='characters'):
     """Render navigation bar"""
+    viewer_link = '<a href="/admin/wcl-desktop">Open Chromium</a>' if wcl_viewer.allowed(session) else ''
     is_admin = session.get('role') == 'admin'
     is_event_manager = session.get('is_event_manager', False)
     em_badge = ' <span class="badge" style="background:#f97316;font-size:10px">EM</span>' if is_event_manager else ''
@@ -1620,6 +1627,7 @@ def render_nav(session, active='characters'):
         <a href="/admin/events" class="{'active' if active == 'events' else ''}">📅 Events</a>
         <a href="/admin/mplus" class="{'active' if active == 'mplus' else ''}">🔑 Mythic+</a>
         <a href="/admin/raids" class="{'active' if active == 'raids' else ''}">⚔️ Raid Analysis</a>
+        {viewer_link}
         {'<a href="/admin/users" class="' + ('active' if active == 'users' else '') + '">⚙️ Admin Users</a>' if is_admin else ''}
         <a href="/admin/change-password" class="{'active' if active == 'password' else ''}">🔑 Password</a>
         <div class="spacer"></div>
@@ -5604,6 +5612,7 @@ def create_app(bot=None):
     app.router.add_get('/unlink', handle_unlink)
     
     # Admin panel routes
+    wcl_viewer.register_routes(app, get_session)
     app.router.add_get('/admin', handle_admin_redirect)
     app.router.add_get('/admin/login', handle_admin_login_page)
     app.router.add_post('/admin/login', handle_admin_login)

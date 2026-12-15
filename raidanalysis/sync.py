@@ -281,7 +281,7 @@ SCRAPE_PAUSE_SECONDS = 1  # between website scrapes (wipe parses), to look less 
 async def _wipe_parses(session, code, fight, roster):
     """
     WCL's API only ranks kills; the website shows parses for wipes too - scraped the same way as for
-    the Discord log posts, when a browser session is configured (WCL_SCRAPE_COOKIES).
+    the Discord log posts, when a browser session is configured (/wcl_session).
     """
     from wcl_web_scraper import scrape_configured, scrape_wcl_web_data
     if not scrape_configured():

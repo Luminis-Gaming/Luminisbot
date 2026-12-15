@@ -51,6 +51,53 @@ Edit the `.env` file with your credentials:
 - `RECORDER_EMAIL` - Warcraft Recorder email (optional)
 - `RECORDER_PASSWORD` - Warcraft Recorder password (optional)
 
+### Private Chromium desktop for wipe parses
+
+The bot uses the Warcraft Logs API first. When rankings are missing, it can read
+the damage or healing table in a dedicated Chromium window. You handle sign-in
+and any human checks in that window. The browser profile stays in the
+`wcl_browser_home` Docker volume. Treat the volume and its backups as sensitive.
+
+1. Deploy a bot image containing this change. For browser access without SSH,
+   set these values in the NAS stack environment or `.env` once.
+
+   | Setting | Value |
+   | --- | --- |
+   | `WCL_DESKTOP_ADMIN` | Your exact LuminisBot web admin username, case-sensitive |
+   | `WCL_DESKTOP_PASSWORD` | A separate random alphanumeric password for the desktop |
+   | `RAID_ANALYSIS_PUBLIC_URL` | Your usual HTTPS admin site origin, without a path |
+
+   The existing HTTPS reverse proxy must preserve the Host header and support
+   WebSocket upgrades on `/admin/wcl-desktop/socket`. Keep ports 7900 and 4444
+   off the public internet. Only the named admin can open the viewer, and a
+   required account password change must be completed first. Leave
+   `WCL_SCRAPE_COOKIES` and `WCL_SCRAPE_USER_AGENT` empty. Desktop mode ignores
+   any previously saved database session and leaves it untouched.
+2. Use both Compose files for deployment and subsequent updates.
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.wcl.yml up -d
+   ```
+
+3. The bot opens or reconnects to Chromium automatically on startup. It tests
+   the latest posted report's last wipe, a kill if there are no wipes, or the
+   WCL home page if no fight is available. If the session works, you're done.
+4. When a check appears, click **Open Chromium** on the admin site or in the
+   private reply to `/wcl_session`. You can bookmark `/admin/wcl-desktop`.
+   Sign in to the site if needed, enter the desktop password, complete any
+   prompts in Chromium and click **Disconnect**. The viewer disconnects after
+   ten minutes. Leave Chromium running. The next lookup resumes
+   automatically after verification. Click **Test again** in Discord to check
+   immediately. While verification is pending, the bot leaves the page alone
+   and continues posting API data without sending session DMs.
+
+Leaving `WCL_DESKTOP_ADMIN` blank disables the HTTPS viewer. The local viewer
+at <http://127.0.0.1:7900/> remains available on the Docker host. Anyone with
+desktop access can use the signed-in profile. Only sign in with an account
+whose reports you intend the bot to access. If Chromium is unavailable, the
+bot still posts the API data. Without the optional Compose file, the existing
+manual session command remains available.
+
 ## 🎮 WoW Addon
 
 LuminisBot includes a World of Warcraft addon that displays your Discord raid events in-game!

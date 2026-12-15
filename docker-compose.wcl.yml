@@ -1,0 +1,33 @@
+# Optional private desktop. Use together with docker-compose.yml (see README).
+services:
+  luminisbot:
+    environment:
+      WCL_DESKTOP: "1"
+      WCL_DESKTOP_ADMIN: ${WCL_DESKTOP_ADMIN:-}
+      WCL_SCRAPE_COOKIES: ""
+      WCL_SCRAPE_USER_AGENT: ""
+    networks:
+      - wcl-desktop
+
+  wcl-browser:
+    image: selenium/standalone-chromium:4.55.0-20261212
+    hostname: wcl-browser
+    restart: unless-stopped
+    shm_size: 2gb
+    environment:
+      SE_VNC_PASSWORD: ${WCL_DESKTOP_PASSWORD:?Set WCL_DESKTOP_PASSWORD in .env}
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_SESSION_TIMEOUT: "86400"
+      SE_SESSION_REQUEST_TIMEOUT: "15"
+    ports:
+      - "127.0.0.1:7900:7900"
+    networks:
+      - wcl-desktop
+    volumes:
+      - wcl_browser_home:/home/seluser
+
+networks:
+  wcl-desktop:
+
+volumes:
+  wcl_browser_home:

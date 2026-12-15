@@ -433,6 +433,15 @@ def _format_overheal_mobile(entry):
     else:
         return "N/A"
 
+# Footer line when a table has no parses, by fight_details['parses_unavailable'] (see wcl_api.get_fight_details)
+PARSES_UNAVAILABLE_NOTES = {
+    'rejected': "⚠️ No parses: Warcraft Logs rejected the bot's browser session - an admin can refresh it with /wcl_session",
+    'no_session': "No parses: Warcraft Logs only ranks kills, and wipe parses need a browser session (/wcl_session)",
+    'failed': "No parses: couldn't fetch this wipe's parses from Warcraft Logs",
+    'not_ranked': "No parses yet: Warcraft Logs hasn't ranked this kill - try again in a few minutes",
+}
+
+
 def create_mobile_friendly_embed(table_data, ranking_data, fight_details, fight_duration_seconds, metric, boss_health_percentage=None, encounter_name=None):
     """Create a mobile-friendly embed with spec emojis and colored parse indicators."""
     print(f"[DEBUG] Mobile embed - table_data exists: {table_data is not None}")
@@ -567,11 +576,15 @@ def create_mobile_friendly_embed(table_data, ranking_data, fight_details, fight_
     # Footer: parse color legend (no role legend needed — spec emojis are self-explanatory)
     legend_parts = []
     legend_parts.append("Parse / iLvl: 🟡95+ 🟣75+ 🔵50+ 🟢25+ ⚫<25")
-    
+
     if total_players > max_players:
         legend_parts.append(f"Top {max_players} of {total_players} shown")
-    
-    embed.set_footer(text=" • ".join(legend_parts))
+
+    footer = " • ".join(legend_parts)
+    missing = PARSES_UNAVAILABLE_NOTES.get((fight_details or {}).get('parses_unavailable')) if not parses else None
+    if missing:
+        footer = f"{missing}\n{footer}"
+    embed.set_footer(text=footer)
     
     return embed
 

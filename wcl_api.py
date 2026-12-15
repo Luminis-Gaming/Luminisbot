@@ -173,7 +173,7 @@ async def get_fight_details(session, token, report_code, fight_id, encounter_id,
     print(f"[DEBUG] WCL: Fetching fight details for report: {report_code}, fight ID: {fight_id}, metric: {metric}")
     
     # Import here to avoid circular import
-    from wcl_web_scraper import scrape_wcl_web_data, scrape_configured
+    from wcl_web_scraper import scrape_wcl_web_data, scrape_configured, session_status
 
     # Get basic fight data from GraphQL (table, playerDetails, etc.)
     fight_details = await get_fight_details_with_compare_type(session, token, report_code, fight_id, encounter_id, difficulty, metric)
@@ -184,14 +184,16 @@ async def get_fight_details(session, token, report_code, fight_id, encounter_id,
 
     # The GraphQL `rankings` field is the primary source for parse/ilvl percentiles, but
     # the API only ranks kills. Wipe percentiles exist only on the website, so for wipes
-    # we fall back to scraping when a browser session (WCL_SCRAPE_COOKIES) is configured.
+    # we fall back to scraping when a browser session (/wcl_session) is configured.
+    # When none come back, 'parses_unavailable' says why, for the embed's footer.
     rankings = fight_details.get('rankings')
     ranked_fights = rankings.get('data') if isinstance(rankings, dict) else rankings
     if ranked_fights:
         return fight_details
 
     if not is_kill and not scrape_configured():
-        print("[DEBUG] No rankings for this wipe and WCL_SCRAPE_COOKIES not set - skipping scrape")
+        print("[DEBUG] No rankings for this wipe and no WCL browser session set - skipping scrape")
+        fight_details['parses_unavailable'] = 'no_session'
         return fight_details
 
     fights_data = fight_details.get('fights', [])
@@ -205,7 +207,7 @@ async def get_fight_details(session, token, report_code, fight_id, encounter_id,
         start_time = fight_info.get('startTime')
         end_time = fight_info.get('endTime')
 
-        if start_time and end_time:
+        if start_time is not None and end_time is not None:
             # Attempt web scraping
             scraped_data = await scrape_wcl_web_data(session, report_code, fight_id, start_time, end_time, encounter_id, metric)
 
@@ -213,6 +215,9 @@ async def get_fight_details(session, token, report_code, fight_id, encounter_id,
                 # Inject the scraped data into the fight_details structure
                 fight_details['scraped_parses'] = scraped_data
 
+    if not fight_details.get('scraped_parses'):
+        fight_details['parses_unavailable'] = ('rejected' if session_status() == 'rejected'
+                                               else 'not_ranked' if is_kill else 'failed')
     return fight_details
 
 

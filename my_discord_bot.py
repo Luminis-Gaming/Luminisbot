@@ -66,6 +66,10 @@ tree = discord.app_commands.CommandTree(client)
 import mythicplus
 mythicplus.setup(client, tree)
 
+# --- /wcl_session: the WCL browser session for wipe parses ---
+import wcl_session_command
+wcl_session_command.setup(tree)
+
 # --- Raid analysis (Wipefest-style pull breakdowns on the admin site) ---
 import raidanalysis
 
@@ -325,6 +329,8 @@ async def on_ready():
     run_migrations()
     
     setup_database()
+
+    wcl_session_command.start_desktop(client)
     
     # Add persistent view for button interactions
     if not hasattr(client, 'added_view'):

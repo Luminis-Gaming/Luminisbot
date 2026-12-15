@@ -66,7 +66,7 @@ def _damage_one_pull(r, role, metric, active, raid_active, focus_section, number
              (f"{r['raid_rank']} / {r['raid_size']}" if r['raid_rank'] else '—', f"Raid rank among the {peers}"),
              (_pct(active), f'Active time · raid {_pct(raid_active)}' if raid_active else 'Active time')]
     wipe = ('<p class="muted small">No parse for this wipe: Warcraft Logs only shows those on its website, which '
-            'needs a browser session set up (WCL_SCRAPE_COOKIES).</p>' if wipe and r['parse'] is None else
+            'needs a browser session set up (/wcl_session in Discord).</p>' if wipe and r['parse'] is None else
             WIPE_PARSE_NOTE.replace(' - no kill parse yet', '') if wipe else '')
     return f"""
     <div class="card">
@@ -126,7 +126,7 @@ def damage_tab(numbered, player, pull_href, focus_section='', pull_focus=None):
             {table}</table></div>
         {f'<h4>Parse per pull</h4>{chart}' if chart else ''}
         {'<p class="muted small">No parse for some wipes: Warcraft Logs only shows those on its website, which needs '
-         'a browser session set up (WCL_SCRAPE_COOKIES).</p>' if no_wipe_parses else ''}
+         'a browser session set up (/wcl_session in Discord).</p>' if no_wipe_parses else ''}
         {'<p class="muted small">* Wipe parses are shown, but only kill parses count - Warcraft Logs only ranks '
          'kills' + (" (none yet here, so the tiles use the wipes')" if from_wipes and parses else '') + '.</p>'
          if any(not r['kill'] and r['parse'] is not None for r in rows) else ''}"""
