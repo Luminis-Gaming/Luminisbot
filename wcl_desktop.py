@@ -74,13 +74,13 @@ async def _eval(ws, expression):
 async def _tab_ws(http):
     """WebSocket URL for the first page tab (creates one if Chrome has none)."""
     async with http.get(f"{CDP_BASE}/json") as r:
-        tabs = await r.json()
+        tabs = await r.json(content_type=None)
     for t in tabs:
         if t.get("type") == "page":
             p = urlparse(t["webSocketDebuggerUrl"])
             return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
     async with http.put(f"{CDP_BASE}/json/new?about:blank") as r:
-        t = await r.json()
+        t = await r.json(content_type=None)
     p = urlparse(t["webSocketDebuggerUrl"])
     return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
 
@@ -230,5 +230,5 @@ async def fetch(code, fight_id, metric, parse_table, *, admin=False):
                 async with http.ws_connect(ws_url) as ws:
                     return await _visit(ws, target, parse_table, admin=admin)
         except Exception as exc:
-            print(f"[WARN] WCL desktop unavailable ({type(exc).__name__})")
+            print(f"[WARN] WCL desktop unavailable ({type(exc).__name__}: {exc})")
             return "offline", {}

@@ -13,7 +13,6 @@ services:
       WCL_CLIENT_ID: ${WCL_CLIENT_ID}
       WCL_CLIENT_SECRET: ${WCL_CLIENT_SECRET}
       WCL_DESKTOP: "1"
-      WCL_CDP_HOST: "127.0.0.1"
 
       # Battle.net OAuth
       BLIZZARD_CLIENT_ID: ${BLIZZARD_CLIENT_ID}
@@ -55,32 +54,25 @@ services:
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
 
-  # Plain Chromium with CDP — shares the bot's network namespace so Chrome's
-  # localhost:9222 is directly reachable from the bot without bind address tricks.
   wcl-browser:
     image: selenium/standalone-chromium:4.55.0-20261212
+    hostname: wcl-browser
     restart: unless-stopped
     shm_size: 2gb
     user: "0"
-    network_mode: "service:luminisbot"
-    depends_on:
-      - luminisbot
+    environment:
+      DISPLAY: ""
     entrypoint: ["bash", "-c"]
     command:
       - |
-        rm -rf /tmp/.X11-unix && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
-        Xvfb :0 -screen 0 1280x720x24 -nolisten tcp -ac &
-        export DISPLAY=:0
-        sleep 2
         rm -f /home/seluser/wcl-profile/SingletonLock /home/seluser/wcl-profile/SingletonSocket /home/seluser/wcl-profile/SingletonCookie
         CHROME=$$(which chromium-browser 2>/dev/null || which chromium 2>/dev/null || which google-chrome 2>/dev/null || echo /opt/google/chrome/chrome)
-        exec "$$CHROME" \
+        "$$CHROME" \
+          --headless=new \
           --no-sandbox \
           --disable-gpu \
-          --disable-gpu-compositing \
-          --disable-software-rasterizer \
           --disable-dev-shm-usage \
-          --remote-debugging-port=9222 \
+          --remote-debugging-port=9223 \
           --no-first-run \
           --disable-default-apps \
           --disable-extensions \
@@ -90,7 +82,39 @@ services:
           --disable-features=dbus \
           --user-data-dir=/home/seluser/wcl-profile \
           --window-size=1280,720 \
-          about:blank
+          about:blank &
+        CHROME_PID=$$!
+        sleep 2
+        cat > /tmp/proxy.py << 'PYEOF'
+        import socket, threading
+        def fwd(s, d):
+            try:
+                while True:
+                    b = s.recv(65536)
+                    if not b:
+                        break
+                    d.sendall(b)
+            except Exception:
+                pass
+            finally:
+                s.close()
+                d.close()
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('0.0.0.0', 9222))
+        srv.listen(5)
+        print('CDP proxy: 0.0.0.0:9222 -> 127.0.0.1:9223', flush=True)
+        while True:
+            c, _ = srv.accept()
+            u = socket.socket()
+            u.connect(('127.0.0.1', 9223))
+            threading.Thread(target=fwd, args=(c, u), daemon=True).start()
+            threading.Thread(target=fwd, args=(u, c), daemon=True).start()
+        PYEOF
+        python3 /tmp/proxy.py &
+        wait $$CHROME_PID
+    networks:
+      - luminisbot-network
     volumes:
       - wcl_browser_home:/home/seluser
 
