@@ -170,8 +170,15 @@ async def _click_challenge(ws):
 _STEALTH = """\
 Object.defineProperty(navigator, 'webdriver', {get: () => false});
 Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+Object.defineProperty(navigator, 'plugins', {
+  get: () => [1, 2, 3, 4, 5],
+});
 window.chrome = {runtime: {}, loadTimes: function(){}, csi: function(){}};
+const origQuery = window.navigator.permissions.query;
+window.navigator.permissions.query = (parameters) =>
+  parameters.name === 'notifications'
+    ? Promise.resolve({state: Notification.permission})
+    : origQuery(parameters);
 """
 
 
