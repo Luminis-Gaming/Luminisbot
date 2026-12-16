@@ -75,9 +75,12 @@ async def _tab_ws(http):
     """WebSocket URL for the first page tab (creates one if Chrome has none)."""
     async with http.get(f"{CDP_BASE}/json") as r:
         raw = await r.text()
-        if not raw.strip():
-            print(f"[DEBUG] WCL CDP /json empty response (status={r.status})")
-        tabs = json.loads(raw)
+        try:
+            tabs = json.loads(raw)
+        except json.JSONDecodeError:
+            print(f"[DEBUG] WCL CDP /json bad response: status={r.status} "
+                  f"len={len(raw)} body={raw[:300]!r}")
+            raise
     for t in tabs:
         if t.get("type") == "page":
             p = urlparse(t["webSocketDebuggerUrl"])
