@@ -157,8 +157,18 @@ async def _click_challenge(ws):
 # Visit a report page and read the table
 # ---------------------------------------------------------------------------
 
+_STEALTH = """\
+Object.defineProperty(navigator, 'webdriver', {get: () => false});
+Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+window.chrome = {runtime: {}, loadTimes: function(){}, csi: function(){}};
+"""
+
+
 async def _visit(ws, target, parse_table, *, admin):
     is_home = target == ORIGIN + "/"
+
+    await _cdp(ws, "Page.addScriptToEvaluateOnNewDocument", source=_STEALTH)
 
     async def read():
         return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
@@ -199,7 +209,11 @@ async def _visit(ws, target, parse_table, *, admin):
 
     final = await read()
     if final == "challenge":
-        print("[WARN] WCL: Cloudflare challenge not resolved after ~25 s")
+        title = await _eval(ws, "document.title")
+        url = await _eval(ws, "location.href")
+        has_iframe = await _eval(ws, "!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"]')")
+        print(f"[WARN] WCL: Cloudflare challenge not resolved after ~25 s "
+              f"(title={title!r}, url={url!r}, iframe={has_iframe}, clicked={clicked})")
         return "manual", {}
     return ("home" if is_home else "empty"), {}
 

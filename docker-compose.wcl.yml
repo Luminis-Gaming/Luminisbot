@@ -3,28 +3,31 @@ services:
   luminisbot:
     environment:
       WCL_DESKTOP: "1"
+      WCL_CDP_HOST: "127.0.0.1"
       WCL_SCRAPE_COOKIES: ""
       WCL_SCRAPE_USER_AGENT: ""
-    networks:
-      - wcl-desktop
 
   wcl-browser:
     image: selenium/standalone-chromium:4.55.0-20261212
-    hostname: wcl-browser
     restart: unless-stopped
     shm_size: 2gb
+    network_mode: "service:luminisbot"
+    depends_on:
+      - luminisbot
     entrypoint: ["bash", "-c"]
     command:
       - |
-        Xvfb :99 -screen 0 1280x720x24 -nolisten tcp &
-        export DISPLAY=:99
+        rm -rf /tmp/.X11-unix && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+        Xvfb :0 -screen 0 1280x720x24 -nolisten tcp -ac &
+        export DISPLAY=:0
         sleep 2
         CHROME=$$(which chromium-browser 2>/dev/null || which chromium 2>/dev/null || which google-chrome 2>/dev/null || echo /opt/google/chrome/chrome)
         exec "$$CHROME" \
           --no-sandbox \
           --disable-gpu \
+          --disable-gpu-compositing \
+          --disable-software-rasterizer \
           --disable-dev-shm-usage \
-          --remote-debugging-address=0.0.0.0 \
           --remote-debugging-port=9222 \
           --no-first-run \
           --disable-default-apps \
@@ -32,16 +35,12 @@ services:
           --disable-sync \
           --disable-background-networking \
           --disable-component-update \
+          --disable-features=dbus \
           --user-data-dir=/home/seluser/wcl-profile \
           --window-size=1280,720 \
           about:blank
-    networks:
-      - wcl-desktop
     volumes:
       - wcl_browser_home:/home/seluser
-
-networks:
-  wcl-desktop:
 
 volumes:
   wcl_browser_home:
