@@ -71,9 +71,12 @@ async def _eval(ws, expression):
         return None
 
 
+_CDP_HEADERS = {"Host": f"127.0.0.1:{CDP_PORT}"}
+
+
 async def _tab_ws(http):
     """WebSocket URL for the first page tab (creates one if Chrome has none)."""
-    async with http.get(f"{CDP_BASE}/json") as r:
+    async with http.get(f"{CDP_BASE}/json", headers=_CDP_HEADERS) as r:
         raw = await r.text()
         try:
             tabs = json.loads(raw)
@@ -85,7 +88,7 @@ async def _tab_ws(http):
         if t.get("type") == "page":
             p = urlparse(t["webSocketDebuggerUrl"])
             return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
-    async with http.put(f"{CDP_BASE}/json/new?about:blank") as r:
+    async with http.put(f"{CDP_BASE}/json/new?about:blank", headers=_CDP_HEADERS) as r:
         raw = await r.text()
         t = json.loads(raw)
     p = urlparse(t["webSocketDebuggerUrl"])
@@ -234,7 +237,7 @@ async def fetch(code, fight_id, metric, parse_table, *, admin=False):
                 timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()
             ) as http:
                 ws_url = await _tab_ws(http)
-                async with http.ws_connect(ws_url) as ws:
+                async with http.ws_connect(ws_url, headers=_CDP_HEADERS) as ws:
                     return await _visit(ws, target, parse_table, admin=admin)
         except Exception as exc:
             print(f"[WARN] WCL desktop unavailable ({type(exc).__name__}: {exc})")
