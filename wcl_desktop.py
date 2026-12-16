@@ -74,13 +74,17 @@ async def _eval(ws, expression):
 async def _tab_ws(http):
     """WebSocket URL for the first page tab (creates one if Chrome has none)."""
     async with http.get(f"{CDP_BASE}/json") as r:
-        tabs = await r.json(content_type=None)
+        raw = await r.text()
+        if not raw.strip():
+            print(f"[DEBUG] WCL CDP /json empty response (status={r.status})")
+        tabs = json.loads(raw)
     for t in tabs:
         if t.get("type") == "page":
             p = urlparse(t["webSocketDebuggerUrl"])
             return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
     async with http.put(f"{CDP_BASE}/json/new?about:blank") as r:
-        t = await r.json(content_type=None)
+        raw = await r.text()
+        t = json.loads(raw)
     p = urlparse(t["webSocketDebuggerUrl"])
     return f"ws://{CDP_HOST}:{CDP_PORT}{p.path}"
 
