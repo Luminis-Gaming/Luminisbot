@@ -177,11 +177,61 @@ async def _challenge_pos(ws):
         return None
 
 
+CLICK_PORT = int(os.getenv("WCL_CLICK_PORT", "9224"))
+_WINDOW = ("JSON.stringify([window.screenX, window.screenY, "
+           "window.outerWidth - window.innerWidth, window.outerHeight - window.innerHeight])")
+
+
+async def _os_click(ws, x, y):
+    """Click with the real X11 pointer in the browser container. Events sent through
+    CDP have screenX == clientX, which no real mouse produces and Turnstile rejects."""
+    sx, sy, dw, dh = json.loads(await _eval(ws, _WINDOW))
+    screen = f"{sx + dw // 2 + x} {sy + dh + y}\n"
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(CDP_HOST, CLICK_PORT), 5)
+    try:
+        writer.write(screen.encode())
+        await writer.drain()
+        reply = (await asyncio.wait_for(reader.readline(), 5)).decode().strip()
+    finally:
+        writer.close()
+    if reply != "ok":
+        raise RuntimeError(reply or "no reply")
+
+
+# WCL's own /human-challenge page ("One Quick Check") has an "I am a human and
+# not a bot" control. Take the deepest visible element whose text starts that way.
+_HUMAN_BUTTON = """\
+(function(){
+    var re = /^\\s*i('| a)m (a )?human/i;
+    var els = document.querySelectorAll('body *');
+    for (var i = 0; i < els.length; i++) {
+        var e = els[i], t = e.innerText || e.value || e.getAttribute('aria-label') || '';
+        if (!re.test(t)) continue;
+        if (Array.prototype.some.call(e.children, function(c){ return re.test(c.innerText || ''); })) continue;
+        var r = e.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+    }
+    return null;
+})()
+"""
+
+
+async def _human_button_pos(ws):
+    pos = await _eval(ws, _HUMAN_BUTTON)
+    return tuple(pos) if isinstance(pos, list) and len(pos) == 2 else None
+
+
 async def _click_challenge(ws):
-    pos = await _challenge_pos(ws)
+    pos = await _challenge_pos(ws) or await _human_button_pos(ws)
     if not pos:
         return False
     x, y = pos
+    try:
+        await _os_click(ws, x, y)
+        return "os"
+    except Exception as exc:
+        print(f"[WARN] WCL: X11 click unavailable ({type(exc).__name__}: {exc}), using CDP click")
     await _cdp(ws, "Input.dispatchMouseEvent", type="mouseMoved", x=x - 40, y=y + 15)
     await asyncio.sleep(0.15)
     await _cdp(ws, "Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
@@ -190,7 +240,7 @@ async def _click_challenge(ws):
         await _cdp(ws, "Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
         if t == "mousePressed":
             await asyncio.sleep(0.08)
-    return True
+    return "cdp"
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +258,8 @@ _FINGERPRINT = """\
         ua: navigator.userAgent,
         webdriver: navigator.webdriver,
         webgl: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl ? 'no-debug-info' : 'none'),
-        text: ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').slice(0, 200)
+        text: ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').slice(0, 200),
+        form: ((document.querySelector('form') || document.body || {}).outerHTML || '').replace(/\\s+/g, ' ').slice(0, 600)
     });
 })()
 """
@@ -255,11 +306,13 @@ async def _visit(ws, target, parse_table, *, admin, progress):
             now = clock()
             if challenge_since is None:
                 challenge_since = now
-            if now - challenge_since >= 2 and now - last_click >= 5:
+            # Leave ~8 s between clicks so a "Verifying..." state is not interrupted.
+            if now - challenge_since >= 2 and now - last_click >= 8:
                 last_click = now
-                if await _click_challenge(ws):
+                how = await _click_challenge(ws)
+                if how:
                     clicked = progress["clicked"] = True
-                    print("[DEBUG] WCL: clicked Cloudflare challenge")
+                    print(f"[DEBUG] WCL: clicked Cloudflare challenge ({how})")
             await asyncio.sleep(0.5)
             continue
 
