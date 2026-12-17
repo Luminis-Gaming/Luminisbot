@@ -320,6 +320,8 @@ async def _visit(ws, target, parse_table, *, admin, progress):
             print(f"[DEBUG] WCL: Cloudflare challenge passed after {clock() - challenge_since:.0f} s")
             challenge_since = None
             deadline = clock() + LOAD_SECONDS
+            # The challenge redirect can drop ?fight=&type=, so allow fresh navigations.
+            nav_count = 0
 
         if is_home and page == "ok":
             return "home", {}
@@ -327,6 +329,8 @@ async def _visit(ws, target, parse_table, *, admin, progress):
         if not is_home and isinstance(page, str) and page.lstrip().startswith("<"):
             progress["phase"] = "parsing"
             data = await parse_table(page)
+            if not data:
+                print(f"[DEBUG] WCL: damage table found but no parses in it ({len(page)} chars)")
             return ("ready" if data else "empty"), data
 
         progress["phase"] = f"waiting for page ({page})"
@@ -341,6 +345,10 @@ async def _visit(ws, target, parse_table, *, admin, progress):
     if await read() == "challenge":
         await _log_challenge(ws, clicked)
         return "manual", {}
+    if not is_home:
+        url = await _eval(ws, "location.href")
+        print(f"[DEBUG] WCL: no damage table before timing out "
+              f"(last state={page!r}, url={url!r}, navigations={nav_count})")
     return ("home" if is_home else "empty"), {}
 
 
