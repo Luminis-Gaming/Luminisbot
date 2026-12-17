@@ -145,6 +145,9 @@ class SessionModal(discord.ui.Modal, title="Warcraft Logs browser session"):
             return
         print(f"[CMD] WCL browser session updated by {interaction.user} ({interaction.user.id})")
 
+        if wcl_desktop.enabled():
+            await _check_desktop(interaction)
+            return
         code, fight = await _test_fight()
         test = await scraper.test_session(code, fight)
         info = await asyncio.to_thread(scraper.session_info)
@@ -182,6 +185,17 @@ def _desktop_help():
             "service is running (`docker compose ps wcl-browser`).")
 
 
+DESKTOP_LOGIN_HELP = (
+    "The damage table loaded without its **Parse %** column, so the bot's browser is most likely "
+    "not logged in to Warcraft Logs. To log it in once:\n"
+    "1. Log in to warcraftlogs.com in your own browser (tick *remember me*).\n"
+    "2. F12 → **Network** → reload → click the top request to warcraftlogs.com → **Request Headers**.\n"
+    "3. Copy the whole **Cookie** value, press **Log in with cookies** below and paste it "
+    "(the user agent field can stay empty).\n"
+    "The bot copies only the login cookies into its browser, which keeps them from then on."
+)
+
+
 async def _open_on_startup():
     code, fight = await _test_fight()
     # The browser container can take longer to start than the bot.
@@ -208,12 +222,12 @@ async def _check_desktop(interaction):
         'manual': "Cloudflare challenge didn't auto-resolve. The bot will keep trying on the next request.",
         'offline': "Couldn't reach the browser. Check the wcl-browser service.",
         'home': "Browser is online. No posted boss fight was available to test.",
-        'empty': "No parse numbers found. Check that the damage table loaded in the browser.",
+        'empty': DESKTOP_LOGIN_HELP,
         'ready': f"Read damage parses for **{len(data)} players** from a {kind}.",
     }[state]
     if state == 'ready' and kind == 'kill':
         message += " No wipe was available to test."
-    if state not in ('ready', 'home'):
+    if state not in ('ready', 'home', 'empty'):
         message += "\n\n" + _desktop_help()
     await interaction.followup.send(message, view=DesktopView(), ephemeral=True)
 
@@ -229,6 +243,13 @@ class DesktopView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         await _check_desktop(interaction)
+
+    @discord.ui.button(label="Log in with cookies", style=discord.ButtonStyle.secondary, emoji="🍪")
+    async def log_in(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _is_admin(interaction):
+            await interaction.response.send_message("Only server admins can do this.", ephemeral=True)
+            return
+        await interaction.response.send_modal(SessionModal(None))
 
 
 def setup(tree: app_commands.CommandTree):

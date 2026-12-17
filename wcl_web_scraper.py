@@ -430,8 +430,13 @@ async def test_session(report_code=None, fight=None):
         return None, f"request failed: {e}"
 
 
+async def _saved_login_cookies():
+    return await asyncio.to_thread(_scrape_cookies)
+
+
 async def read_desktop(report_code, fight_id, metric, *, admin=False):
-    return await wcl_desktop.fetch(report_code, fight_id, metric, parse_table_response, admin=admin)
+    return await wcl_desktop.fetch(report_code, fight_id, metric, parse_table_response, admin=admin,
+                                   login_cookies=_saved_login_cookies)
 
 
 async def scrape_wcl_web_data(session, report_code, fight_id, start_time, end_time, encounter_id, metric):

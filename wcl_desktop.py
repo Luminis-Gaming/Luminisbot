@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from urllib.parse import urlparse
 
 import aiohttp
@@ -284,6 +285,44 @@ _TABLE_SHAPE = """\
 """
 
 
+# Cloudflare's cookies are tied to the browser and IP they were issued to; never copy them in.
+_SKIP_COOKIES = {"cf_clearance", "__cf_bm", "_cfuvid", "cf_chl_rc_m"}
+_injected = None  # the saved Cookie header last put into the browser
+
+
+async def _add_login_cookies(ws, header):
+    """Put a logged-in WCL session (a Cookie header) into the browser. Returns how many were set."""
+    count = 0
+    expires = time.time() + 400 * 86400  # WCL replaces these with its own expiry on the next response
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if not sep or not name or name in _SKIP_COOKIES:
+            continue
+        await _cdp(ws, "Network.setCookie", name=name, value=value, url=ORIGIN + "/",
+                   secure=True, sameSite="Lax", expires=expires)
+        count += 1
+    return count
+
+
+async def _log_in(ws, login_cookies):
+    """The table has no parse column: the browser isn't logged in. Add the saved WCL login
+    once per saved cookie set. Returns True when it added cookies and the page should be reloaded."""
+    global _injected
+    if not login_cookies:
+        return False
+    try:
+        header = await login_cookies()
+    except Exception as exc:
+        print(f"[WARN] WCL: couldn't load the saved login cookies ({type(exc).__name__}: {exc})")
+        return False
+    if not header or header == _injected:
+        return False
+    _injected = header
+    count = await _add_login_cookies(ws, header)
+    print(f"[DEBUG] WCL: browser isn't logged in - added {count} saved WCL login cookies, reloading")
+    return count > 0
+
+
 async def _log_challenge(ws, clicked):
     url = await _eval(ws, "location.href")
     info = await _eval(ws, _FINGERPRINT)
@@ -297,9 +336,10 @@ async def _log_challenge(ws, clicked):
     print(f"[WARN] WCL: browser as Cloudflare sees it: {info}")
 
 
-async def _visit(ws, target, parse_table, *, admin, progress):
+async def _visit(ws, target, parse_table, *, admin, progress, login_cookies=None):
     is_home = target == ORIGIN + "/"
     clock = asyncio.get_running_loop().time
+    tried_login = False
 
     async def read():
         return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
@@ -348,6 +388,13 @@ async def _visit(ws, target, parse_table, *, admin, progress):
         if not is_home and isinstance(page, str) and page.lstrip().startswith("<"):
             progress["phase"] = "parsing"
             data = await parse_table(page)
+            if not data and not tried_login:
+                tried_login = True
+                if await _log_in(ws, login_cookies):
+                    await _cdp(ws, "Page.reload", ignoreCache=True)
+                    await asyncio.sleep(3)
+                    deadline = max(deadline, clock() + LOAD_SECONDS)
+                    continue
             if not data:
                 shape = await _eval(ws, _TABLE_SHAPE)
                 print(f"[DEBUG] WCL: damage table found but no parses in it ({len(page)} chars): {shape}")
@@ -372,8 +419,10 @@ async def _visit(ws, target, parse_table, *, admin, progress):
     return ("home" if is_home else "empty"), {}
 
 
-async def fetch(code, fight_id, metric, parse_table, *, admin=False):
-    """Return (state, parses). Cloudflare challenges are handled automatically."""
+async def fetch(code, fight_id, metric, parse_table, *, admin=False, login_cookies=None):
+    """Return (state, parses). Cloudflare challenges are handled automatically.
+    login_cookies: async callable returning a saved WCL Cookie header, used only when the
+    table comes back without a parse column (the browser isn't logged in)."""
     async with _lock:
         progress = {"phase": "connecting", "clicked": False}
         try:
@@ -383,7 +432,8 @@ async def fetch(code, fight_id, metric, parse_table, *, admin=False):
             ) as http:
                 ws_url = await _tab_ws(http)
                 async with http.ws_connect(ws_url, headers=_CDP_HEADERS) as ws:
-                    return await _visit(ws, target, parse_table, admin=admin, progress=progress)
+                    return await _visit(ws, target, parse_table, admin=admin, progress=progress,
+                                        login_cookies=login_cookies)
         except Exception as exc:
             print(f"[WARN] WCL desktop unavailable ({type(exc).__name__}: {exc}; "
                   f"phase={progress['phase']}, clicked={progress['clicked']})")

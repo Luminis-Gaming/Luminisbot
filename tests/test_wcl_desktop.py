@@ -25,6 +25,13 @@ TABLE = """
 </tr></table>
 """
 
+NO_PARSE_TABLE = """
+<table id="main-table-0"><tr id="main-table-row-0-1-2">
+<td class="main-table-name"><a href="#">Raider</a></td>
+<td class="main-table-amount">1.2m</td>
+</tr></table>
+"""
+
 
 class TestSessionCommand(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -74,6 +81,9 @@ class _CDPStub:
         self.url = None
         self.content = content
         self.calls = []
+        self.cookies_set = []
+        self.reloads = 0
+        self.after_reload = None
 
     def setup_routes(self, app):
         app.router.add_get("/json", self.json_handler)
@@ -105,6 +115,16 @@ class _CDPStub:
                 await ws.send_json({"id": mid, "result": {"result": {"type": "string", "value": value}}})
 
             elif method == "Input.dispatchMouseEvent":
+                await ws.send_json({"id": mid, "result": {}})
+
+            elif method == "Network.setCookie":
+                self.cookies_set.append(data["params"]["name"])
+                await ws.send_json({"id": mid, "result": {"success": True}})
+
+            elif method == "Page.reload":
+                self.reloads += 1
+                if self.after_reload is not None:
+                    self.content = self.after_reload
                 await ws.send_json({"id": mid, "result": {}})
 
             else:
@@ -191,6 +211,23 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertIn("Raider", result)
 
+    async def test_logged_out_table_adds_saved_login_once(self):
+        self.cdp.content = NO_PARSE_TABLE
+        self.cdp.after_reload = TABLE
+        saved = "remember_web_59ba=abc; cf_clearance=xyz; __cf_bm=q; wcl_session=s1"
+        self.enterContext(patch.object(desktop, "_injected", None))
+        with patch.object(scraper, "_scrape_cookies", return_value=saved):
+            result = await self.scrape()
+            self.assertEqual(result["Raider"]["rankPercent"], 92)
+            self.assertEqual(self.cdp.cookies_set, ["remember_web_59ba", "wcl_session"])
+            self.assertEqual(self.cdp.reloads, 1)
+
+            # Same saved cookies and still logged out: no second attempt.
+            self.cdp.content = NO_PARSE_TABLE
+            self.assertEqual(await self.scrape(), {})
+            self.assertEqual(self.cdp.reloads, 1)
+        self.legacy.assert_not_called()
+
     async def test_persistent_challenge_returns_empty(self):
         self.cdp.content = "challenge"
         with patch.object(desktop, "_click_challenge", new_callable=AsyncMock, return_value=False), \
@@ -261,12 +298,14 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
         sent = interaction.followup.send.await_args
         self.assertTrue(sent.kwargs["ephemeral"])
         buttons = sent.kwargs["view"].children
-        self.assertEqual([button.label for button in buttons], ["Test again"])
+        self.assertEqual([button.label for button in buttons], ["Test again", "Log in with cookies"])
         interaction.response.defer.reset_mock()
         with patch.object(command, "_test_fight", return_value=("ABC12", {"id": 3, "kill": False})):
             await buttons[0].callback(interaction)
         interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         permissions.manage_guild = False
         await buttons[0].callback(interaction)
-        self.assertEqual(interaction.response.send_message.await_count, 2)
+        await buttons[1].callback(interaction)
+        self.assertEqual(interaction.response.send_message.await_count, 3)
+        interaction.response.send_modal.assert_not_awaited()
         self.legacy.assert_not_called()
