@@ -275,9 +275,11 @@ _TABLE_SHAPE = """\
     var row = t.querySelector('tbody tr');
     var cells = row ? Array.prototype.map.call(row.querySelectorAll('td'),
         function(d){ return d.className.split(' ')[0]; }) : [];
+    var perf = row && row.querySelector('td.main-table-performance');
     return JSON.stringify({
         headers: heads,
         firstRowCells: cells,
+        parseCell: perf ? perf.innerHTML.replace(/\\s+/g, ' ').trim().slice(0, 300) : null,
         loginLink: !!document.querySelector('a[href*="/login"], a[href*="oauth"]'),
         user: ((document.querySelector('#user-menu, .user-name, [class*="username"]') || {}).innerText || '').trim().slice(0, 40)
     });

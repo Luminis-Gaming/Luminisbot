@@ -488,7 +488,9 @@ def _extract_percentage(row, cell_class):
 
     link = cell.find('a')
     if not link:
-        return None
+        # Some views show the number without a link: take the first 0-100 number in the cell.
+        match = re.search(r'\d+', cell.get_text(' ', strip=True))
+        return int(match.group()) if match and int(match.group()) <= 100 else None
 
     text = link.get_text(strip=True)
     text_clean = ''.join(c for c in text if c.isdigit())

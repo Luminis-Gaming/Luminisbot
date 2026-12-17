@@ -33,6 +33,22 @@ NO_PARSE_TABLE = """
 """
 
 
+class TestParseCell(unittest.IsolatedAsyncioTestCase):
+    async def test_reads_numbers_with_or_without_a_link(self):
+        html = """<table id="main-table-0">
+        <tr id="main-table-row-0-1-1"><td class="main-table-performance"><span class="rare">87</span></td>
+            <td class="main-table-name"><a href="#">Plain</a></td></tr>
+        <tr id="main-table-row-0-1-2"><td class="main-table-performance"><a>92</a></td>
+            <td class="main-table-name"><a href="#">Linked</a></td></tr>
+        <tr id="main-table-row-0-1-3"><td class="main-table-performance"><span>-</span></td>
+            <td class="main-table-name"><a href="#">Hidden</a></td></tr>
+        </table>"""
+        data = await scraper.parse_table_response(html)
+        self.assertEqual(data["Plain"]["rankPercent"], 87)
+        self.assertEqual(data["Linked"]["rankPercent"], 92)
+        self.assertNotIn("Hidden", data)
+
+
 class TestSessionCommand(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.enterContext(patch.dict(os.environ, WCL_DESKTOP=""))
