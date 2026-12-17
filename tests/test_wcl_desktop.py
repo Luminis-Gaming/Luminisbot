@@ -193,7 +193,8 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
 
     async def test_persistent_challenge_returns_empty(self):
         self.cdp.content = "challenge"
-        with patch.object(desktop, "_click_challenge", new_callable=AsyncMock, return_value=False):
+        with patch.object(desktop, "_click_challenge", new_callable=AsyncMock, return_value=False), \
+                patch.object(desktop, "CHALLENGE_SECONDS", 3):
             result = await self.scrape()
         self.assertEqual(result, {})
         self.assertFalse(desktop.paused())

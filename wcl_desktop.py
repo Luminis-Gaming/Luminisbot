@@ -140,21 +140,24 @@ _CHECK_CF = """\
 # Cloudflare challenge auto-click
 # ---------------------------------------------------------------------------
 
-def _find_turnstile(node):
-    """Depth-first search of a pierced DOM tree for the Turnstile iframe."""
+def _iframes(node):
+    """Every iframe in a pierced DOM tree (shadow roots and frame documents included)."""
     if node.get("nodeName") == "IFRAME":
-        attrs = node.get("attributes") or []
-        src = dict(zip(attrs[::2], attrs[1::2])).get("src", "")
-        if "challenges.cloudflare.com" in src:
-            return node
+        yield node
     kids = (node.get("children") or []) + (node.get("shadowRoots") or [])
     if node.get("contentDocument"):
         kids.append(node["contentDocument"])
     for kid in kids:
-        found = _find_turnstile(kid)
-        if found:
-            return found
-    return None
+        yield from _iframes(kid)
+
+
+def _src(node):
+    attrs = node.get("attributes") or []
+    return dict(zip(attrs[::2], attrs[1::2])).get("src", "")
+
+
+def _find_turnstile(node):
+    return next((f for f in _iframes(node) if "challenges.cloudflare.com" in _src(f)), None)
 
 
 async def _challenge_pos(ws):
@@ -194,8 +197,39 @@ async def _click_challenge(ws):
 # Visit a report page and read the table
 # ---------------------------------------------------------------------------
 
-async def _visit(ws, target, parse_table, *, admin):
+CHALLENGE_SECONDS = 30
+LOAD_SECONDS = 40
+
+_FINGERPRINT = """\
+(function(){
+    var gl = document.createElement('canvas').getContext('webgl');
+    var dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    return JSON.stringify({
+        ua: navigator.userAgent,
+        webdriver: navigator.webdriver,
+        webgl: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl ? 'no-debug-info' : 'none'),
+        text: ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').slice(0, 200)
+    });
+})()
+"""
+
+
+async def _log_challenge(ws, clicked):
+    url = await _eval(ws, "location.href")
+    info = await _eval(ws, _FINGERPRINT)
+    try:
+        doc = await _cdp(ws, "DOM.getDocument", depth=-1, pierce=True)
+        frames = [_src(f)[:80] for f in _iframes(doc.get("root") or {})]
+    except Exception as exc:
+        frames = f"error: {exc}"
+    print(f"[WARN] WCL: Cloudflare challenge not resolved after {CHALLENGE_SECONDS} s "
+          f"(url={url!r}, clicked={clicked}, iframes={frames})")
+    print(f"[WARN] WCL: browser as Cloudflare sees it: {info}")
+
+
+async def _visit(ws, target, parse_table, *, admin, progress):
     is_home = target == ORIGIN + "/"
+    clock = asyncio.get_running_loop().time
 
     async def read():
         return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
@@ -203,30 +237,46 @@ async def _visit(ws, target, parse_table, *, admin):
     page = await read()
     nav_count = 0
     if page in (None, "blank", "other", "loading"):
+        progress["phase"] = "navigating"
         await _cdp(ws, "Page.navigate", url=target)
         nav_count += 1
         await asyncio.sleep(2)
 
     clicked = False
-    for tick in range(50):  # ~25 s
+    challenge_since = None
+    last_click = 0.0
+    # The challenge and the (heavy) report page each get their own time window.
+    deadline = clock() + CHALLENGE_SECONDS
+    while clock() < deadline:
         page = await read()
 
         if page == "challenge":
-            # Retry the click every ~5 s: Turnstile sometimes re-renders after a failed attempt.
-            if tick >= 4 and tick % 10 == 4:
+            progress["phase"] = "challenge"
+            now = clock()
+            if challenge_since is None:
+                challenge_since = now
+            if now - challenge_since >= 2 and now - last_click >= 5:
+                last_click = now
                 if await _click_challenge(ws):
-                    clicked = True
+                    clicked = progress["clicked"] = True
                     print("[DEBUG] WCL: clicked Cloudflare challenge")
             await asyncio.sleep(0.5)
             continue
+
+        if challenge_since is not None:
+            print(f"[DEBUG] WCL: Cloudflare challenge passed after {clock() - challenge_since:.0f} s")
+            challenge_since = None
+            deadline = clock() + LOAD_SECONDS
 
         if is_home and page == "ok":
             return "home", {}
 
         if not is_home and isinstance(page, str) and page.lstrip().startswith("<"):
+            progress["phase"] = "parsing"
             data = await parse_table(page)
             return ("ready" if data else "empty"), data
 
+        progress["phase"] = f"waiting for page ({page})"
         if page == "other" and nav_count < 2:
             await _cdp(ws, "Page.navigate", url=target)
             nav_count += 1
@@ -235,13 +285,8 @@ async def _visit(ws, target, parse_table, *, admin):
 
         await asyncio.sleep(0.5)
 
-    final = await read()
-    if final == "challenge":
-        title = await _eval(ws, "document.title")
-        url = await _eval(ws, "location.href")
-        has_iframe = await _challenge_pos(ws) is not None
-        print(f"[WARN] WCL: Cloudflare challenge not resolved after ~25 s "
-              f"(title={title!r}, url={url!r}, iframe={has_iframe}, clicked={clicked})")
+    if await read() == "challenge":
+        await _log_challenge(ws, clicked)
         return "manual", {}
     return ("home" if is_home else "empty"), {}
 
@@ -249,14 +294,16 @@ async def _visit(ws, target, parse_table, *, admin):
 async def fetch(code, fight_id, metric, parse_table, *, admin=False):
     """Return (state, parses). Cloudflare challenges are handled automatically."""
     async with _lock:
+        progress = {"phase": "connecting", "clicked": False}
         try:
             target = ORIGIN + "/" if fight_id is None else report_url(code, fight_id, metric)
-            async with asyncio.timeout(45), aiohttp.ClientSession(
+            async with asyncio.timeout(CHALLENGE_SECONDS + LOAD_SECONDS + 20), aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()
             ) as http:
                 ws_url = await _tab_ws(http)
                 async with http.ws_connect(ws_url, headers=_CDP_HEADERS) as ws:
-                    return await _visit(ws, target, parse_table, admin=admin)
+                    return await _visit(ws, target, parse_table, admin=admin, progress=progress)
         except Exception as exc:
-            print(f"[WARN] WCL desktop unavailable ({type(exc).__name__}: {exc})")
+            print(f"[WARN] WCL desktop unavailable ({type(exc).__name__}: {exc}; "
+                  f"phase={progress['phase']}, clicked={progress['clicked']})")
             return "offline", {}
