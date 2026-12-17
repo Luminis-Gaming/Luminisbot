@@ -265,6 +265,25 @@ _FINGERPRINT = """\
 """
 
 
+_TABLE_SHAPE = """\
+(function(){
+    var t = document.querySelector('table#main-table-0');
+    if (!t) return 'no table';
+    var heads = Array.prototype.map.call(t.querySelectorAll('thead th'),
+        function(h){ return h.innerText.trim(); }).filter(Boolean);
+    var row = t.querySelector('tbody tr');
+    var cells = row ? Array.prototype.map.call(row.querySelectorAll('td'),
+        function(d){ return d.className.split(' ')[0]; }) : [];
+    return JSON.stringify({
+        headers: heads,
+        firstRowCells: cells,
+        loginLink: !!document.querySelector('a[href*="/login"], a[href*="oauth"]'),
+        user: ((document.querySelector('#user-menu, .user-name, [class*="username"]') || {}).innerText || '').trim().slice(0, 40)
+    });
+})()
+"""
+
+
 async def _log_challenge(ws, clicked):
     url = await _eval(ws, "location.href")
     info = await _eval(ws, _FINGERPRINT)
@@ -330,7 +349,8 @@ async def _visit(ws, target, parse_table, *, admin, progress):
             progress["phase"] = "parsing"
             data = await parse_table(page)
             if not data:
-                print(f"[DEBUG] WCL: damage table found but no parses in it ({len(page)} chars)")
+                shape = await _eval(ws, _TABLE_SHAPE)
+                print(f"[DEBUG] WCL: damage table found but no parses in it ({len(page)} chars): {shape}")
             return ("ready" if data else "empty"), data
 
         progress["phase"] = f"waiting for page ({page})"
