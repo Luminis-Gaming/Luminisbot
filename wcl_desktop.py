@@ -140,26 +140,53 @@ _CHECK_CF = """\
 # Cloudflare challenge auto-click
 # ---------------------------------------------------------------------------
 
-_CHALLENGE_POS = """\
-(function(){
-    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-    if (!f) return null;
-    var r = f.getBoundingClientRect();
-    if (r.width === 0) return null;
-    return {x: Math.round(r.x + 30), y: Math.round(r.y + 22)};
-})()
-"""
+def _find_turnstile(node):
+    """Depth-first search of a pierced DOM tree for the Turnstile iframe."""
+    if node.get("nodeName") == "IFRAME":
+        attrs = node.get("attributes") or []
+        src = dict(zip(attrs[::2], attrs[1::2])).get("src", "")
+        if "challenges.cloudflare.com" in src:
+            return node
+    kids = (node.get("children") or []) + (node.get("shadowRoots") or [])
+    if node.get("contentDocument"):
+        kids.append(node["contentDocument"])
+    for kid in kids:
+        found = _find_turnstile(kid)
+        if found:
+            return found
+    return None
+
+
+async def _challenge_pos(ws):
+    """Checkbox position of the Turnstile widget. Cloudflare puts the iframe in a
+    closed shadow root, so page JS cannot see it; CDP's pierced DOM can."""
+    try:
+        doc = await _cdp(ws, "DOM.getDocument", depth=-1, pierce=True)
+        frame = _find_turnstile(doc.get("root") or {})
+        if not frame:
+            return None
+        box = await _cdp(ws, "DOM.getBoxModel", backendNodeId=frame["backendNodeId"])
+        q = box["model"]["border"]
+        if q[2] - q[0] <= 0:
+            return None
+        return round(q[0] + 30), round((q[1] + q[5]) / 2)
+    except Exception:
+        return None
 
 
 async def _click_challenge(ws):
-    pos = await _eval(ws, _CHALLENGE_POS)
-    if not pos or not isinstance(pos, dict) or "x" not in pos:
+    pos = await _challenge_pos(ws)
+    if not pos:
         return False
-    x, y = pos["x"], pos["y"]
+    x, y = pos
+    await _cdp(ws, "Input.dispatchMouseEvent", type="mouseMoved", x=x - 40, y=y + 15)
+    await asyncio.sleep(0.15)
+    await _cdp(ws, "Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+    await asyncio.sleep(0.1)
     for t in ("mousePressed", "mouseReleased"):
         await _cdp(ws, "Input.dispatchMouseEvent", type=t, x=x, y=y, button="left", clickCount=1)
         if t == "mousePressed":
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.08)
     return True
 
 
@@ -167,25 +194,8 @@ async def _click_challenge(ws):
 # Visit a report page and read the table
 # ---------------------------------------------------------------------------
 
-_STEALTH = """\
-Object.defineProperty(navigator, 'webdriver', {get: () => false});
-Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-Object.defineProperty(navigator, 'plugins', {
-  get: () => [1, 2, 3, 4, 5],
-});
-window.chrome = {runtime: {}, loadTimes: function(){}, csi: function(){}};
-const origQuery = window.navigator.permissions.query;
-window.navigator.permissions.query = (parameters) =>
-  parameters.name === 'notifications'
-    ? Promise.resolve({state: Notification.permission})
-    : origQuery(parameters);
-"""
-
-
 async def _visit(ws, target, parse_table, *, admin):
     is_home = target == ORIGIN + "/"
-
-    await _cdp(ws, "Page.addScriptToEvaluateOnNewDocument", source=_STEALTH)
 
     async def read():
         return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
@@ -202,7 +212,8 @@ async def _visit(ws, target, parse_table, *, admin):
         page = await read()
 
         if page == "challenge":
-            if tick >= 4 and not clicked:
+            # Retry the click every ~5 s: Turnstile sometimes re-renders after a failed attempt.
+            if tick >= 4 and tick % 10 == 4:
                 if await _click_challenge(ws):
                     clicked = True
                     print("[DEBUG] WCL: clicked Cloudflare challenge")
@@ -228,7 +239,7 @@ async def _visit(ws, target, parse_table, *, admin):
     if final == "challenge":
         title = await _eval(ws, "document.title")
         url = await _eval(ws, "location.href")
-        has_iframe = await _eval(ws, "!!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"]')")
+        has_iframe = await _challenge_pos(ws) is not None
         print(f"[WARN] WCL: Cloudflare challenge not resolved after ~25 s "
               f"(title={title!r}, url={url!r}, iframe={has_iframe}, clicked={clicked})")
         return "manual", {}

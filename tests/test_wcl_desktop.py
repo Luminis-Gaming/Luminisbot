@@ -133,6 +133,24 @@ class _CDPStub:
         return self.content
 
 
+class TestTurnstileSearch(unittest.TestCase):
+    def test_finds_iframe_inside_closed_shadow_root(self):
+        frame = {"nodeName": "IFRAME", "backendNodeId": 7,
+                 "attributes": ["src", "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x"]}
+        tree = {"nodeName": "#document", "children": [
+            {"nodeName": "HTML", "children": [
+                {"nodeName": "DIV", "shadowRoots": [{"nodeName": "#document-fragment", "children": [frame]}]},
+            ]},
+        ]}
+        self.assertIs(desktop._find_turnstile(tree), frame)
+
+    def test_ignores_other_iframes(self):
+        tree = {"nodeName": "#document", "children": [
+            {"nodeName": "IFRAME", "attributes": ["src", "https://example.com/"]},
+        ]}
+        self.assertIsNone(desktop._find_turnstile(tree))
+
+
 class TestDesktop(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.cdp = _CDPStub()
