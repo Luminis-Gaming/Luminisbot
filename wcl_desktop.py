@@ -250,6 +250,7 @@ async def _click_challenge(ws):
 
 CHALLENGE_SECONDS = 30
 LOAD_SECONDS = 40
+PARSE_WAIT_SECONDS = 15
 
 _FINGERPRINT = """\
 (function(){
@@ -342,6 +343,7 @@ async def _visit(ws, target, parse_table, *, admin, progress, login_cookies=None
     is_home = target == ORIGIN + "/"
     clock = asyncio.get_running_loop().time
     tried_login = False
+    table_since = None
 
     async def read():
         return await _eval(ws, _CHECK_CF if is_home else _read_js(target))
@@ -396,7 +398,20 @@ async def _visit(ws, target, parse_table, *, admin, progress, login_cookies=None
                     await _cdp(ws, "Page.reload", ignoreCache=True)
                     await asyncio.sleep(3)
                     deadline = max(deadline, clock() + LOAD_SECONDS)
+                    table_since = None
                     continue
+            if not data:
+                # WCL fills Parse % in after the table renders (wipe parses are computed
+                # separately), so give the column a while before calling it empty.
+                if table_since is None:
+                    table_since = clock()
+                    deadline = max(deadline, table_since + PARSE_WAIT_SECONDS + 2)
+                if clock() - table_since < PARSE_WAIT_SECONDS:
+                    progress["phase"] = "waiting for parses"
+                    await asyncio.sleep(1)
+                    continue
+            if data and table_since is not None:
+                print(f"[DEBUG] WCL: parses filled in {clock() - table_since:.0f} s after the table")
             if not data:
                 shape = await _eval(ws, _TABLE_SHAPE)
                 print(f"[DEBUG] WCL: damage table found but no parses in it ({len(page)} chars): {shape}")
@@ -429,7 +444,7 @@ async def fetch(code, fight_id, metric, parse_table, *, admin=False, login_cooki
         progress = {"phase": "connecting", "clicked": False}
         try:
             target = ORIGIN + "/" if fight_id is None else report_url(code, fight_id, metric)
-            async with asyncio.timeout(CHALLENGE_SECONDS + LOAD_SECONDS + 20), aiohttp.ClientSession(
+            async with asyncio.timeout(CHALLENGE_SECONDS + LOAD_SECONDS + PARSE_WAIT_SECONDS + 20), aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()
             ) as http:
                 ws_url = await _tab_ws(http)

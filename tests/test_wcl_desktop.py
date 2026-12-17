@@ -240,9 +240,24 @@ class TestDesktop(unittest.IsolatedAsyncioTestCase):
 
             # Same saved cookies and still logged out: no second attempt.
             self.cdp.content = NO_PARSE_TABLE
-            self.assertEqual(await self.scrape(), {})
+            with patch.object(desktop, "PARSE_WAIT_SECONDS", 1):
+                self.assertEqual(await self.scrape(), {})
             self.assertEqual(self.cdp.reloads, 1)
         self.legacy.assert_not_called()
+
+    async def test_waits_for_parses_filled_in_after_the_table(self):
+        self.cdp.content = NO_PARSE_TABLE
+
+        async def fill_in_parses():
+            await asyncio.sleep(2)
+            self.cdp.content = TABLE
+
+        task = asyncio.create_task(fill_in_parses())
+        with patch.object(scraper, "_scrape_cookies", return_value=""):
+            result = await self.scrape()
+        await task
+        self.assertEqual(result["Raider"]["rankPercent"], 92)
+        self.assertEqual(self.cdp.reloads, 0)
 
     async def test_persistent_challenge_returns_empty(self):
         self.cdp.content = "challenge"
