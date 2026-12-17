@@ -473,7 +473,9 @@ def _extract_player_name(row):
     if not name_cell:
         return None
 
-    name_link = name_cell.find('a', href='#')
+    # The table endpoint links names with href="#"; the live page may link them elsewhere.
+    name_link = name_cell.find('a', href='#') or next(
+        (a for a in name_cell.find_all('a') if a.get_text(strip=True)), None)
     if not name_link:
         return None
 
@@ -526,6 +528,11 @@ async def parse_table_response(html_content):
             table_rows = [row for row in table_rows if row.get('id') and 'totals' not in row.get('id', '')]
 
         if len(table_rows) == 0:
+            # Last resort: any row with a player name cell.
+            table_rows = [row for row in main_table.find_all('tr') if row.find('td', class_='main-table-name')
+                          and 'totals' not in (row.get('id') or '')]
+
+        if len(table_rows) == 0:
             return {}
 
         # Parse the table data
@@ -552,6 +559,12 @@ async def parse_table_response(html_content):
 
         if scraped_data:
             print(f"[DEBUG] Web scraping successful! Got data for {len(scraped_data)} players")
+        else:
+            first = table_rows[0]
+            name_cell = first.find('td', class_='main-table-name')
+            print(f"[DEBUG] WCL table parse: {len(table_rows)} rows, none readable. First row "
+                  f"id={first.get('id')!r} class={first.get('class')!r} "
+                  f"name cell={' '.join(str(name_cell).split())[:300] if name_cell else None!r}")
 
         return scraped_data
 

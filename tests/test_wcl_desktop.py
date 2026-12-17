@@ -48,6 +48,29 @@ class TestParseCell(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["Linked"]["rankPercent"], 92)
         self.assertNotIn("Hidden", data)
 
+    async def test_live_page_rows_with_names_linked_to_source(self):
+        # Trimmed from the live report page: names link to "&source=N", not "#".
+        def row(rid, parse, name, ilvl):
+            return f"""<tr class="odd" id="main-table-row-{rid}-0-1">
+            <td class="main-table-performance rank">{parse}</td>
+            <td class="main-table-name report-table-name"><table cellspacing="0"><tbody><tr>
+              <td style="border:none;padding:0"><img class="report-table-icon"></td>
+              <td class="tooltip main-table-link"> <a class="
+Priest
+" href="/reports/X?fight=13&amp;type=healing&amp;source={rid}">{name}
+</a></td></tr></tbody></table></td>
+            <td class="main-table-ilvl-performance rank">{ilvl}</td></tr>"""
+        link = lambda n: f'<a class="epic" href="/reports/X?fight=13&amp;graphperf=1">\n{n}\n</a>'
+        html = f"""<table id="main-table-0"><tbody>
+        {row(107, link(99), "Renwyn", link(100))}
+        {row(13, link(59), "Boops", link('71<span style="font-size:10px">*</span>'))}
+        {row(6, "-", "Zorromix", "-")}
+        </tbody><tfoot><tr class="totals" id="main-table-row-totals-0">
+          <td class="main-table-performance rank"><a href="#">100</a></td><td>Total</td></tr></tfoot></table>"""
+        data = await scraper.parse_table_response(html)
+        self.assertEqual(data, {"Renwyn": {"rankPercent": 99, "bracketPercent": 100},
+                                "Boops": {"rankPercent": 59, "bracketPercent": 71}})
+
 
 class TestSessionCommand(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
